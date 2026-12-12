@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+#include "mt7981b-newland-nl-wr9103-common.dtsi"
+
+/ {
+	model = "Newland NL-WR9103";
+	compatible = "newland,nl-wr9103-112m", "creatlentem,clt-r30b1-112m", "mediatek,mt7981";
+};
+
+&partitions {
+	partition@580000 {
+		label = "ubi";
+		reg = <0x0580000 0x7200000>;
+	};
+};

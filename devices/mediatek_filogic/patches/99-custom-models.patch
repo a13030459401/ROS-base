@@ -1,0 +1,281 @@
+--- a/target/linux/mediatek/filogic/base-files/etc/board.d/02_network
++++ b/target/linux/mediatek/filogic/base-files/etc/board.d/02_network
+@@ -11,6 +11,8 @@
+ 	abt,asr3000|\
+ 	buffalo,wsr-6000ax8|\
+ 	cmcc,mr3000d-ciq-256m|\
++	cmcc,mr3000d-clq|\
++	gielink,g33-pro*|\
+ 	cmcc,rax3000m*|\
+ 	cmcc,xr30*|\
+ 	imou,lc-hx3001|\
+@@ -21,6 +23,7 @@
+ 	netis,nx30v2|\
+ 	netis,nx31|\
+ 	newland,nl-wr8103|\
++	newland,nl-wr9103*|\
+ 	nokia,ea0326gmp|\
+ 	mercusys,mr80x-v3|\
+ 	routerich,ax3000-v1|\
+@@ -67,7 +70,9 @@
+ 	creatlentem,clt-r30b1-112m|\
+ 	creatlentem,clt-r30b1-ubi|\
+ 	cudy,wr3000-v1|\
++	bt,r320|\
+ 	globitel,bt-r320|\
++	honor,fur-602|\
+ 	huasifei,wh3000r-nand|\
+ 	jcg,q30-pro|\
+ 	keenetic,kn-3711|\
+@@ -81,9 +86,15 @@
+ 	routerich,ax3000-ubootmod|\
+ 	routerich,be7200|\
+ 	tenbay,wr3000k|\
+-	teralink,tl3020-256mb)
++	superelectron,zn-m5-stock|\
++	teralink,tl3020-256mb|\
++	tplink,wma301*)
+ 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" wan
+ 		;;
++	clx,s20l|\
++	supergateway,s20l)
++		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" wan
++		;;
+ 	asus,tuf-ax4200|\
+ 	iptime,ax3000sm|\
+ 	iptime,ax7800m-6e|\
+
+--- a/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
++++ b/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
+@@ -121,6 +121,7 @@
+ 	bananapi,bpi-r4-lite|\
+ 	bazis,ax3000wm|\
+ 	cmcc,a10-ubootmod|\
++	cmcc,rax3000me|\
+ 	comfast,cf-wr632ax-ubi|\
+ 	comfast,cf-wr632ax-ubootmod|\
+ 	creatlentem,clt-r30b1-ubi|\
+@@ -160,7 +161,14 @@
+ 	acer,vero-w6m|\
+ 	airpi,ap3000m|\
+ 	arcadyan,mozart|\
++	bt,r320|\
++	clx,s20l|\
+ 	cmcc,rax3000m-emmc|\
++	bt,r320|\
++	clx,s20l|\
++	globitel,bt-r320|\
++	supergateway,s20l|\
++	supergateway,s20l|\
+ 	cmcc,xr30-emmc|\
+ 	sl,3000-emmc|\
+ 	glinet,gl-mt2500|\
+@@ -352,6 +360,7 @@
+ 	bananapi,bpi-r4-lite|\
+ 	bazis,ax3000wm|\
+ 	cmcc,a10-ubootmod|\
++	cmcc,rax3000me|\
+ 	comfast,cf-wr632ax-ubi|\
+ 	comfast,cf-wr632ax-ubootmod|\
+ 	creatlentem,clt-r30b1-ubi|\
+@@ -413,6 +422,7 @@
+ 	bananapi,bpi-r4-poe|\
+ 	bananapi,bpi-r4-lite|\
+ 	cmcc,rax3000m|\
++	cmcc,rax3000me|\
+ 	gatonetworks,gdsp|\
+ 	mediatek,mt7988a-rfb)
+ 		if [ "$CI_METHOD" = "emmc" ]; then
+
+--- a/target/linux/mediatek/image/filogic.mk
++++ b/target/linux/mediatek/image/filogic.mk
+@@ -1805,6 +1805,7 @@
+   KERNEL_INITRAMFS := kernel-bin | lzma | \
+ 	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
+   KERNEL_INITRAMFS_SUFFIX := -recovery.itb
++  SUPPORTED_DEVICES += globitel,bt-r320 bt,r320
+   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+ endef
+ TARGET_DEVICES += globitel_bt-r320
+@@ -4077,3 +4078,181 @@
+   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+ endef
+ TARGET_DEVICES += aigo_ags21
++
++define Device/clx_s20l
++  DEVICE_VENDOR := CLX
++  DEVICE_MODEL := S20L
++  DEVICE_ALT0_VENDOR := Super Gateway
++  DEVICE_ALT0_MODEL := S20L
++  DEVICE_DTS := mt7986a-clx-s20l
++  DEVICE_DTS_DIR := ../dts
++  DEVICE_DTS_LOADADDR := 0x47000000
++  SUPPORTED_DEVICES += clx,s20l supergateway,s20l
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7986-firmware mt7986-wo-firmware \
++	kmod-usb3 kmod-nvme kmod-mmc kmod-fs-f2fs kmod-fs-ext4 kmod-fs-vfat \
++	mkf2fs f2fsck e2fsprogs blkid blockdev losetup
++  IMAGES := sysupgrade.bin
++  KERNEL := kernel-bin | lzma | \
++	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
++  KERNEL_INITRAMFS := kernel-bin | lzma | \
++	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
++endef
++TARGET_DEVICES += clx_s20l
++
++define Device/gielink_g33-pro-112m
++  DEVICE_VENDOR := GIELINK
++  DEVICE_MODEL := G33-Pro
++  DEVICE_VARIANT := 112M
++  DEVICE_DTS := mt7981b-gielink-g33-pro-112m
++  DEVICE_DTS_DIR := ../dts
++  SUPPORTED_DEVICES += gielink,g33-pro gielink,g33-pro-112m
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware
++  UBINIZE_OPTS := -E 5
++  BLOCKSIZE := 128k
++  PAGESIZE := 2048
++  IMAGE_SIZE := 114688k
++  KERNEL_IN_UBI := 1
++  IMAGES += factory.bin
++  IMAGE/factory.bin := append-ubi | check-size $$$$(IMAGE_SIZE)
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
++endef
++TARGET_DEVICES += gielink_g33-pro-112m
++
++define Device/honor_fur-602
++  DEVICE_VENDOR := HONOR
++  DEVICE_MODEL := fur-602
++  DEVICE_DTS := mt7981b-honor-fur-602
++  DEVICE_DTS_DIR := ../dts
++  SUPPORTED_DEVICES += honor,fur-602 mediatek,mt7981-spim-snand-rfb
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware
++  UBINIZE_OPTS := -E 5
++  BLOCKSIZE := 128k
++  PAGESIZE := 2048
++  IMAGE_SIZE := 116736k
++  KERNEL_IN_UBI := 1
++  IMAGES += factory.bin
++  IMAGE/factory.bin := append-ubi | check-size $$$$(IMAGE_SIZE)
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
++endef
++TARGET_DEVICES += honor_fur-602
++
++define Device/newland_nl-wr9103-112m
++  DEVICE_VENDOR := Newland
++  DEVICE_MODEL := NL-WR9103
++  DEVICE_VARIANT := 112M
++  DEVICE_DTS := mt7981b-newland-nl-wr9103-112m
++  DEVICE_DTS_DIR := ../dts
++  SUPPORTED_DEVICES += newland,nl-wr9103-112m creatlentem,clt-r30b1-112m
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware
++  UBINIZE_OPTS := -E 5
++  BLOCKSIZE := 128k
++  PAGESIZE := 2048
++  IMAGE_SIZE := 114688k
++  KERNEL_IN_UBI := 1
++  IMAGES += factory.bin
++  IMAGE/factory.bin := append-ubi | check-size $$$$(IMAGE_SIZE)
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
++endef
++TARGET_DEVICES += newland_nl-wr9103-112m
++
++define Device/tplink_wma301_20
++  DEVICE_VENDOR := TP-Link
++  DEVICE_MODEL := WMA301-2.0
++  DEVICE_DTS := mt7981b-tplink-wma301_20
++  DEVICE_DTS_DIR := ../dts
++  SUPPORTED_DEVICES := tplink,wma301,20
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware
++  UBINIZE_OPTS := -E 5
++  BLOCKSIZE := 128k
++  PAGESIZE := 2048
++  IMAGE_SIZE := 116736k
++  KERNEL_IN_UBI := 1
++  IMAGES += factory.bin
++  IMAGE/factory.bin := append-ubi | check-size $$$$(IMAGE_SIZE)
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
++endef
++TARGET_DEVICES += tplink_wma301_20
++
++define Device/tplink_wma301_21
++  DEVICE_VENDOR := TP-Link
++  DEVICE_MODEL := WMA301-2.1
++  DEVICE_DTS := mt7981b-tplink-wma301_21
++  DEVICE_DTS_DIR := ../dts
++  SUPPORTED_DEVICES := tplink,wma301,21
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware
++  UBINIZE_OPTS := -E 5
++  BLOCKSIZE := 128k
++  PAGESIZE := 2048
++  IMAGE_SIZE := 116736k
++  KERNEL_IN_UBI := 1
++  IMAGES += factory.bin
++  IMAGE/factory.bin := append-ubi | check-size $$$$(IMAGE_SIZE)
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
++endef
++TARGET_DEVICES += tplink_wma301_21
++
++define Device/cmcc_rax3000me
++  DEVICE_VENDOR := CMCC
++  DEVICE_MODEL := RAX3000Me
++  DEVICE_DTS := mt7981b-cmcc-rax3000me
++  DEVICE_DTS_OVERLAY := mt7981b-cmcc-rax3000m-nand mt7981b-cmcc-rax3000me-nousb
++  DEVICE_DTS_DIR := ../dts
++  DEVICE_DTC_FLAGS := --pad 4096
++  DEVICE_DTS_LOADADDR := 0x43f00000
++  SUPPORTED_DEVICES := cmcc,rax3000me cmcc,rax3000m
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware
++  KERNEL_LOADADDR := 0x44000000
++  KERNEL := kernel-bin | gzip
++  KERNEL_INITRAMFS := kernel-bin | lzma | \
++	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
++  KERNEL_INITRAMFS_SUFFIX := -recovery.itb
++  KERNEL_IN_UBI := 1
++  UBOOTENV_IN_UBI := 1
++  IMAGES := sysupgrade.itb
++  IMAGE_SIZE := $$(shell expr 64 + $$(CONFIG_TARGET_ROOTFS_PARTSIZE))m
++  IMAGE/sysupgrade.itb := append-kernel | \
++	fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb external-static-with-rootfs | \
++	pad-rootfs | append-metadata
++endef
++TARGET_DEVICES += cmcc_rax3000me
++
++define Device/superelectron_zn-m5-stock
++  DEVICE_VENDOR := SuperElectron
++  DEVICE_MODEL := ZN-M5
++  DEVICE_VARIANT := (stock layout)
++  DEVICE_ALT0_VENDOR := SuperElectron
++  DEVICE_ALT0_MODEL := ZN-M8
++  DEVICE_ALT0_VARIANT := (stock layout)
++  DEVICE_DTS := mt7981b-superelectron-zn-m5-stock
++  DEVICE_DTS_DIR := ../dts
++  SUPPORTED_DEVICES += superelectron,zn-m5-stock mediatek,mt7981-spim-snand-rfb
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware
++  UBINIZE_OPTS := -E 5
++  BLOCKSIZE := 128k
++  PAGESIZE := 2048
++  IMAGE_SIZE := 65536k
++  KERNEL_IN_UBI := 1
++  IMAGES += factory.bin
++  IMAGE/factory.bin := append-ubi | check-size $$$$(IMAGE_SIZE)
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
++endef
++TARGET_DEVICES += superelectron_zn-m5-stock
++
++define Device/cmcc-mr3000d-clq
++  DEVICE_VENDOR := CMCC
++  DEVICE_MODEL := MR3000D-Clq
++  DEVICE_DTS := mt7981b-cmcc-mr3000d-clq
++  DEVICE_DTS_DIR := ../dts
++  SUPPORTED_DEVICES += cmcc,mr3000d-clq
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware
++  UBINIZE_OPTS := -E 5
++  BLOCKSIZE := 128k
++  PAGESIZE := 2048
++  IMAGE_SIZE := 116736k
++  KERNEL_IN_UBI := 1
++  IMAGES += factory.bin
++  IMAGE/factory.bin := append-ubi | check-size $$$$(IMAGE_SIZE)
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
++endef
++TARGET_DEVICES += cmcc-mr3000d-clq

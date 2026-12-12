@@ -1,0 +1,7 @@
+openwrt/
+ib-stage/
+ib-release/
+tc-dl/
+tc-release/
+*.tar.zst
+*.ipk

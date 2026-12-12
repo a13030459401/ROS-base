@@ -1,0 +1,525 @@
+name: Rebuild Unified Base ImageBuilder (OpenWrt 25.12 + Linux 6.12)
+
+on:
+  schedule:
+    # 每天北京时间 01:00 (UTC 17:00) 自动检查上游源码更新并同步重编底座
+    - cron: '0 17 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '构建目标底座'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - 'both'
+          - 'qualcommax_ipq60xx'
+          - 'mediatek_filogic'
+      nocache:
+        description: '忽略工具链缓存'
+        required: true
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      only_sync_toolchain:
+        description: '仅将已缓存工具链同步持久化到 Release (toolchain-cache)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      run_fast_pack:
+        description: '底座同步完成后尝试触发下游 fast-pack.yml'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+env:
+  TZ: Asia/Shanghai
+
+concurrency:
+  group: ros-base-rebuild
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    outputs:
+      targets: ${{ steps.set-targets.outputs.targets }}
+      should_build: ${{ steps.upstream.outputs.should_build }}
+      stamp_fingerprint: ${{ steps.upstream.outputs.stamp_fingerprint }}
+      upstream_fp: ${{ steps.upstream.outputs.upstream_fp }}
+      upstream_summary: ${{ steps.upstream.outputs.upstream_summary }}
+    steps:
+      - name: Resolve Target Matrix
+        id: set-targets
+        run: |
+          TARGET_INPUT="${{ inputs.target || 'both' }}"
+          case "$TARGET_INPUT" in
+            both)
+              echo 'targets=["qualcommax_ipq60xx","mediatek_filogic"]' >> "$GITHUB_OUTPUT"
+              ;;
+            qualcommax_ipq60xx)
+              echo 'targets=["qualcommax_ipq60xx"]' >> "$GITHUB_OUTPUT"
+              ;;
+            mediatek_filogic)
+              echo 'targets=["mediatek_filogic"]' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unsupported target: $TARGET_INPUT" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check Upstream Source Updates
+        id: upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_INPUT: ${{ inputs.target || 'both' }}
+          ONLY_SYNC: ${{ inputs.only_sync_toolchain || 'false' }}
+        run: |
+          set -euo pipefail
+          fetch_sha() {
+            local url="$1" ref="$2" sha=""
+            for attempt in 1 2 3; do
+              sha="$(git ls-remote "$url" "refs/heads/${ref}" 2>/dev/null | awk 'NR==1{print $1}')"
+              if [ -n "$sha" ]; then
+                printf '%s' "$sha"
+                return 0
+              fi
+              sleep $((attempt * 3))
+            done
+            echo "::error::获取上游分支失败: ${url} (${ref})" >&2
+            return 1
+          }
+
+          SHA_OPENWRT="$(fetch_sha https://github.com/openwrt/openwrt.git openwrt-25.12)"
+          SHA_PACKAGES="$(fetch_sha https://github.com/openwrt/packages.git openwrt-25.12)"
+          SHA_LUCI="$(fetch_sha https://github.com/openwrt/luci.git openwrt-25.12)"
+          SHA_KIDDIN9="$(fetch_sha https://github.com/kiddin9/op-packages.git main)"
+          SHA_IMMORTAL="$(fetch_sha https://github.com/immortalwrt/immortalwrt.git openwrt-25.12)"
+
+          FP_RAW="$(printf 'openwrt=%s\npackages=%s\nluci=%s\nkiddin9=%s\nimmortalwrt=%s\n' \
+            "$SHA_OPENWRT" "$SHA_PACKAGES" "$SHA_LUCI" "$SHA_KIDDIN9" "$SHA_IMMORTAL")"
+          UPSTREAM_FP="$(printf '%s\n' "$FP_RAW" | sha256sum | cut -c1-16)"
+          UPSTREAM_SUMMARY="openwrt=${SHA_OPENWRT:0:8} packages=${SHA_PACKAGES:0:8} luci=${SHA_LUCI:0:8} kiddin9=${SHA_KIDDIN9:0:8} immortalwrt=${SHA_IMMORTAL:0:8}"
+
+          echo "当前上游源码快照: ${UPSTREAM_SUMMARY}"
+          echo "当前上游指纹: ${UPSTREAM_FP}"
+
+          PUBLISHED_BODY="$(gh release view base-ib --repo "$GH_REPO" --json body -q .body 2>/dev/null || true)"
+          PUBLISHED_FP="$(printf '%s\n' "$PUBLISHED_BODY" | sed -n 's/.*\[upstream-fingerprint: \([0-9a-f]\{16\}\)\].*/\1/p' | head -n 1)"
+          ASSETS="$(gh release view base-ib --repo "$GH_REPO" --json assets -q '.assets[].name' 2>/dev/null || true)"
+          HAS_BOTH="false"
+          if printf '%s\n' "$ASSETS" | grep -Fxq 'ib-ros-mediatek-filogic-25.12.tar.zst' && \
+             printf '%s\n' "$ASSETS" | grep -Fxq 'ib-ros-qualcommax-ipq60xx-25.12.tar.zst'; then
+            HAS_BOTH="true"
+          fi
+
+          echo "已发布 base-ib 上游指纹: ${PUBLISHED_FP:-<none>} (双底座资产完整=${HAS_BOTH})"
+
+          SHOULD_BUILD="true"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            if [ -n "$PUBLISHED_FP" ] && [ "$PUBLISHED_FP" = "$UPSTREAM_FP" ] && [ "$HAS_BOTH" = "true" ]; then
+              echo "定时检查：上游源码无更新且双底座完整，跳过本次底座编译。"
+              SHOULD_BUILD="false"
+            else
+              echo "定时检查：检测到上游源码更新（或首次建立指纹/资产缺失），将自动同步并重新编译底座。"
+            fi
+          else
+            echo "手动触发 (${EVENT_NAME})：执行底座构建。"
+          fi
+
+          STAMP_FP="false"
+          if [ "$TARGET_INPUT" = "both" ] && [ "$ONLY_SYNC" != "true" ]; then
+            STAMP_FP="true"
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "stamp_fingerprint=${STAMP_FP}" >> "$GITHUB_OUTPUT"
+          echo "upstream_fp=${UPSTREAM_FP}" >> "$GITHUB_OUTPUT"
+          echo "upstream_summary=${UPSTREAM_SUMMARY}" >> "$GITHUB_OUTPUT"
+
+  rebuild-base-ib:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.prepare.outputs.targets) }}
+    steps:
+      - name: Checkout Base Repo
+        uses: actions/checkout@v4
+
+      - name: Free Disk Space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Initialize Build Environment & UPX 4.2.4
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget dwarves \
+            llvm python3-pyelftools libpython3-dev aria2 jq qemu-utils ccache rename \
+            libelf-dev device-tree-compiler libgmp3-dev libmpc-dev libfuse-dev zstd
+          sudo timedatectl set-timezone "Asia/Shanghai"
+          wget -qO /tmp/upx.tar.xz https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-amd64_linux.tar.xz
+          sudo tar -xJf /tmp/upx.tar.xz --strip-components=1 -C /usr/local/bin upx-4.2.4-amd64_linux/upx
+          rm -f /tmp/upx.tar.xz
+          upx --version | head -n 1
+
+      - name: Clone OpenWrt 25.12 & Apply Base Overlay (${{ matrix.target }})
+        run: |
+          git clone --depth 1 -b openwrt-25.12 https://github.com/openwrt/openwrt.git openwrt
+          sudo mkdir -p -m 777 /mnt/openwrt/build_dir openwrt/staging_dir
+          rm -rf openwrt/build_dir
+          ln -sf /mnt/openwrt/build_dir openwrt/build_dir
+          bash ./scripts/apply_kwrt_overlay.sh "$PWD/openwrt" "${{ matrix.target }}"
+
+      - name: Cache Toolchain & Build Dir
+        id: cache_tc
+        uses: stupidloud/cachewrtbuild@main
+        with:
+          ccache: 'false'
+          mixkey: ros-2512-${{ matrix.target }}-ib
+          clean: ${{ (inputs.nocache || 'false') == 'true' }}
+          prefix: ${{ github.workspace }}/openwrt
+
+      - name: Compute Toolchain Key & Restore Permanent Release (toolchain-cache)
+        id: rel_tc
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_TOKEN: ${{ secrets.PRIVATE_SYNC_TOKEN }}
+          SYNC_REPO: ${{ secrets.PRIVATE_SYNC_REPO }}
+        run: |
+          TC_HASH="$(printf '%s:%s\n' "$(git -C openwrt rev-parse HEAD:tools)" "$(git -C openwrt rev-parse HEAD:toolchain)" | sha256sum | cut -c1-12)"
+          if [ "${{ matrix.target }}" = "mediatek_filogic" ]; then
+            TC_ASSET="toolchain-ros-25.12-${TC_HASH}.tar.zst"
+          else
+            TC_ASSET="toolchain-ros-25.12-${{ matrix.target }}-${TC_HASH}.tar.zst"
+          fi
+          FILOGIC_ASSET="toolchain-ros-25.12-${TC_HASH}.tar.zst"
+          echo "tc_hash=${TC_HASH}" >> "$GITHUB_OUTPUT"
+          echo "tc_asset=${TC_ASSET}" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ inputs.nocache || 'false' }}" = "true" ]; then
+            echo "nocache=true，跳过永久 Release 工具链恢复。"
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${{ steps.cache_tc.outputs.hit }}" = "1" ]; then
+            echo "已命中 GitHub Actions Cache，无需从 Release 重复拉取。"
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mkdir -p tc-dl
+          DL_ASSET=""
+          HOST_ONLY_ASSET=""
+
+          try_download_from_repo() {
+            local repo="$1" tok="$2"
+            [ -n "$repo" ] && [ -n "$tok" ] || return 1
+            if GH_TOKEN="$tok" gh release download toolchain-cache --repo "$repo" -p "${TC_ASSET}" -D tc-dl --clobber 2>/dev/null; then
+              DL_ASSET="${TC_ASSET}"
+              return 0
+            elif [ "${{ matrix.target }}" = "mediatek_filogic" ]; then
+              local fb
+              fb="$(GH_TOKEN="$tok" gh release view toolchain-cache --repo "$repo" --json assets -q '.assets | map(select((.name | startswith("toolchain-ros-25.12-")) and ((.name | contains("qualcommax")) | not))) | .[0].name // ""' 2>/dev/null || true)"
+              if [ -n "$fb" ] && GH_TOKEN="$tok" gh release download toolchain-cache --repo "$repo" -p "$fb" -D tc-dl --clobber 2>/dev/null; then
+                DL_ASSET="$fb"
+                return 0
+              fi
+            else
+              local fb
+              fb="$(GH_TOKEN="$tok" gh release view toolchain-cache --repo "$repo" --json assets -q '.assets | map(select(.name | startswith("toolchain-ros-25.12-${{ matrix.target }}-"))) | .[0].name // ""' 2>/dev/null || true)"
+              if [ -n "$fb" ] && GH_TOKEN="$tok" gh release download toolchain-cache --repo "$repo" -p "$fb" -D tc-dl --clobber 2>/dev/null; then
+                DL_ASSET="$fb"
+                return 0
+              elif GH_TOKEN="$tok" gh release download toolchain-cache --repo "$repo" -p "${FILOGIC_ASSET}" -D tc-dl --clobber 2>/dev/null; then
+                HOST_ONLY_ASSET="${FILOGIC_ASSET}"
+                return 0
+              fi
+            fi
+            return 1
+          }
+
+          if ! try_download_from_repo "$GITHUB_REPOSITORY" "$GH_TOKEN"; then
+            if [ -n "${SYNC_REPO:-}" ] && [ -n "${SYNC_TOKEN:-}" ]; then
+              echo "本仓库暂无 toolchain-cache，尝试从下游仓库复用工具链缓存..."
+              try_download_from_repo "$SYNC_REPO" "$SYNC_TOKEN" || true
+            fi
+          fi
+
+          restore_hostpkg_stamps() {
+            if [ -d openwrt/staging_dir/hostpkg/.build_stamps ]; then
+              mkdir -p /mnt/openwrt/build_dir/hostpkg
+              cp -a openwrt/staging_dir/hostpkg/.build_stamps/. /mnt/openwrt/build_dir/hostpkg/
+              find /mnt/openwrt/build_dir/hostpkg -maxdepth 2 -type f \( -name '.prepared*' -o -name '.configured*' -o -name '.built*' \) -exec touch {} + || true
+              if [ -d openwrt/staging_dir/hostpkg/stamp ]; then
+                find openwrt/staging_dir/hostpkg/stamp -maxdepth 1 -type f -exec touch {} + || true
+              fi
+            fi
+          }
+
+          if [ -n "${DL_ASSET}" ]; then
+            echo "命中永久 Release 完整工具链缓存: ${DL_ASSET}，正在解压校验..."
+            tar -I zstd -xf "tc-dl/${DL_ASSET}" -C openwrt
+            rm -rf tc-dl
+            GCC_BIN="$(find openwrt/staging_dir/toolchain-*/bin -maxdepth 1 -name '*-openwrt-linux-musl-gcc' | head -n 1)"
+            if [ -z "${GCC_BIN}" ] || "${GCC_BIN}" -v 2>&1 | grep -Fq -- '--with-newlib'; then
+              echo "警告：缓存 ${DL_ASSET} 为半成品 stage-1 gcc (--with-newlib)，丢弃 target toolchain 并重新编译完整 gcc/final！"
+              rm -rf openwrt/staging_dir/toolchain-*
+              find openwrt/staging_dir/host/stamp -type f -exec touch {} + 2>/dev/null || true
+              restore_hostpkg_stamps
+              sed -i -e 's/ \$(tools\/stamp-compile)//g' -e 's/ \$(tools\/stamp-install)//g' openwrt/Makefile openwrt/toolchain/Makefile
+              echo "host_restored=true" >> "$GITHUB_OUTPUT"
+              echo "restored=false" >> "$GITHUB_OUTPUT"
+            else
+              find openwrt/staging_dir/host/stamp openwrt/staging_dir/toolchain-*/stamp -type f -exec touch {} + 2>/dev/null || true
+              restore_hostpkg_stamps
+              sed -i -e 's/ \$(tool[^)]*\/stamp-compile)//g' -e 's/ \$(tool[^)]*\/stamp-install)//g' openwrt/Makefile openwrt/toolchain/Makefile
+              echo "永久工具链恢复并通过 gcc/final 校验，已跳过 tools 与 toolchain 编译。"
+              echo "host_restored=true" >> "$GITHUB_OUTPUT"
+              echo "restored=true" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ -n "${HOST_ONLY_ASSET}" ]; then
+            echo "未找到 ${{ matrix.target }} 专属工具链缓存，从 ${HOST_ONLY_ASSET} 仅恢复 staging_dir/host*（跳过 tools 编译，完整编译本平台 toolchain）..."
+            rm -rf openwrt/staging_dir/toolchain-*
+            tar -I zstd -xf "tc-dl/${HOST_ONLY_ASSET}" -C openwrt --wildcards 'staging_dir/host*'
+            rm -rf tc-dl
+            find openwrt/staging_dir/host/stamp -type f -exec touch {} + 2>/dev/null || true
+            restore_hostpkg_stamps
+            sed -i -e 's/ \$(tools\/stamp-compile)//g' -e 's/ \$(tools\/stamp-install)//g' openwrt/Makefile openwrt/toolchain/Makefile
+            echo "host_restored=true" >> "$GITHUB_OUTPUT"
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "未找到永久 Release 工具链资产 ${TC_ASSET}，将在工具链编完后立即归档上传。"
+            rm -rf tc-dl
+            echo "host_restored=false" >> "$GITHUB_OUTPUT"
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download Package Sources
+        if: (inputs.only_sync_toolchain || 'false') != 'true'
+        run: |
+          cd openwrt
+          make download -j8
+
+      - name: Compile Cross-Toolchain (Step 10a)
+        if: (inputs.only_sync_toolchain || 'false') != 'true' && steps.rel_tc.outputs.restored != 'true'
+        run: |
+          cd openwrt
+          echo "$(($(nproc)+1)) thread toolchain compile (host_restored=${{ steps.rel_tc.outputs.host_restored }})"
+          if [ "${{ steps.rel_tc.outputs.host_restored }}" = "true" ]; then
+            make -j$(($(nproc)+1)) toolchain/compile || make -j1 V=s toolchain/compile
+          else
+            make -j$(($(nproc)+1)) tools/compile toolchain/compile || make -j1 V=s tools/compile toolchain/compile
+          fi
+
+      - name: Persist Toolchain to Permanent Release (toolchain-cache)
+        if: (inputs.only_sync_toolchain || 'false') != 'true' || steps.rel_tc.outputs.restored == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TC_ASSET="${{ steps.rel_tc.outputs.tc_asset }}"
+          if [ "${{ inputs.nocache || 'false' }}" != "true" ] && [ "${{ inputs.only_sync_toolchain || 'false' }}" != "true" ]; then
+            if gh release view toolchain-cache --json assets -q ".assets[].name" 2>/dev/null | grep -Fxq "${TC_ASSET}"; then
+              echo "永久 Release (toolchain-cache) 中已存在 ${TC_ASSET}，跳过重复上传。"
+              exit 0
+            fi
+          fi
+
+          if ! compgen -G "openwrt/staging_dir/tool*" >/dev/null || ! compgen -G "openwrt/staging_dir/host*" >/dev/null; then
+            echo "错误：未检测到已编译的 openwrt/staging_dir/{host*,tool*}，无法打包工具链缓存。" >&2
+            exit 1
+          fi
+
+          GCC_BIN="$(find openwrt/staging_dir/toolchain-*/bin -maxdepth 1 -name '*-openwrt-linux-musl-gcc' | head -n 1)"
+          if [ -z "${GCC_BIN}" ] || "${GCC_BIN}" -v 2>&1 | grep -Fq -- '--with-newlib'; then
+            echo "错误：当前 toolchain 仅为 stage-1 gcc (--with-newlib)，跳过上传以免污染 toolchain-cache。" >&2
+            exit 1
+          fi
+
+          mkdir -p tc-release
+          if [ -d /mnt/openwrt/build_dir/hostpkg ]; then
+            mkdir -p openwrt/staging_dir/hostpkg/.build_stamps
+            (cd /mnt/openwrt/build_dir/hostpkg && find . -maxdepth 2 -type f \( -name '.prepared*' -o -name '.configured*' -o -name '.built*' \) -print0 | xargs -0 -r cp --parents -a -t "${GITHUB_WORKSPACE}/openwrt/staging_dir/hostpkg/.build_stamps/")
+          fi
+          (
+            cd openwrt
+            tar -I 'zstd -T0 -9' -cf "../tc-release/${TC_ASSET}" staging_dir/host* staging_dir/tool*
+          )
+          ls -lh "tc-release/${TC_ASSET}"
+          if ! gh release view toolchain-cache >/dev/null 2>&1; then
+            gh release create toolchain-cache "tc-release/${TC_ASSET}" \
+              --title "OpenWrt 25.12 Cross-Toolchain Cache" \
+              --notes "Permanent cross-toolchain cache (staging_dir/host* + staging_dir/tool*) for OpenWrt 25.12 base ImageBuilder rebuilds."
+          else
+            gh release upload toolchain-cache "tc-release/${TC_ASSET}" --clobber
+          fi
+          rm -rf tc-release
+
+      - name: Compile Kernel, Packages & Standalone ImageBuilder (Step 10b)
+        if: (inputs.only_sync_toolchain || 'false') != 'true'
+        run: |
+          cd openwrt
+          df -hT
+          echo "$(($(nproc)+1)) thread full compile"
+          make -j$(($(nproc)+1)) || make -j1 V=s
+          df -hT
+
+      - name: Assemble Clean Standalone ImageBuilder Artifact (${{ matrix.target }})
+        if: (inputs.only_sync_toolchain || 'false') != 'true'
+        run: |
+          mkdir -p ib-stage ib-release
+          TARGET_KEY="${{ matrix.target }}"
+          TARGET_PATH="${TARGET_KEY/_//}"
+          TARGET_DASH="${TARGET_KEY//_/-}"
+          OUT_TAR="ib-release/ib-ros-${TARGET_DASH}-25.12.tar.zst"
+
+          IB_BUILT="$(find "openwrt/bin/targets/${TARGET_PATH}" -maxdepth 1 -name '*imagebuilder*.tar.zst' | head -n 1)"
+          if [[ -z "$IB_BUILT" || ! -f "$IB_BUILT" ]]; then
+            echo "错误：未在 openwrt/bin/targets/${TARGET_PATH}/ 中找到编译生成的 ImageBuilder 归档" >&2
+            ls -la "openwrt/bin/targets/${TARGET_PATH}/" >&2
+            exit 1
+          fi
+
+          if [[ "$TARGET_KEY" == "mediatek_filogic" ]]; then
+            REQ_IMGS=(
+              ros-mediatek-filogic-h3c_magic-nx30-pro-squashfs-factory.bin
+              ros-mediatek-filogic-superelectron_zn-m5-stock-squashfs-factory.bin
+              ros-mediatek-filogic-clx_s20l-squashfs-sysupgrade.bin
+              ros-mediatek-filogic-cmcc_rax3000me-squashfs-sysupgrade.itb
+            )
+          else
+            REQ_IMGS=(
+              ros-qualcommax-ipq60xx-jdcloud_re-ss-01-squashfs-factory.bin
+              ros-qualcommax-ipq60xx-jdcloud_re-ss-01-squashfs-sysupgrade.bin
+            )
+          fi
+
+          for req_img in "${REQ_IMGS[@]}"; do
+            if [[ ! -f "openwrt/bin/targets/${TARGET_PATH}/${req_img}" ]]; then
+              echo "错误：关键镜像产物缺失 ${req_img}" >&2
+              ls -lh "openwrt/bin/targets/${TARGET_PATH}/" >&2
+              exit 1
+            fi
+          done
+
+          tar -I zstd -xf "$IB_BUILT" -C ib-stage
+          IB_ROOT="$(find ib-stage -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          mkdir -p "$IB_ROOT/packages"
+
+          # 汇集所有已编出的目标 kmod 与 feed ipk（纯净开源底座，不含私有插件）
+          find openwrt/bin -name '*.ipk' -exec cp -n {} "$IB_ROOT/packages/" \;
+          rm -f "$IB_ROOT/packages/Packages"*
+
+          IB_KDIR="$(find "$IB_ROOT/build_dir" -maxdepth 2 -type d -name "linux-${TARGET_KEY}" | head -n 1)"
+          if [[ -n "$IB_KDIR" ]]; then
+            find openwrt/build_dir -path "*/linux-${TARGET_KEY}/*-kernel.bin" -exec cp -n {} "$IB_KDIR/" \; || true
+          fi
+
+          cat > "$IB_ROOT/repositories.conf" <<'EOF'
+          src/gz imagebuilder file:packages
+          EOF
+
+          (cd "$IB_ROOT" && make package_index)
+          tar -I 'zstd -T0 -19' -cf "$OUT_TAR" -C ib-stage "$(basename "$IB_ROOT")"
+          ls -lh "$OUT_TAR"
+
+      - name: Upload Clean Base ImageBuilder to Public & Downstream Releases (base-ib)
+        if: (inputs.only_sync_toolchain || 'false') != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_TOKEN: ${{ secrets.PRIVATE_SYNC_TOKEN }}
+          SYNC_REPO: ${{ secrets.PRIVATE_SYNC_REPO }}
+        run: |
+          set -euo pipefail
+          TARGET_KEY="${{ matrix.target }}"
+          OUT_TAR="ib-release/ib-ros-${TARGET_KEY//_/-}-25.12.tar.zst"
+
+          upload_release() {
+            local repo="$1" tok="$2"
+            for attempt in 1 2 3 4 5; do
+              if ! GH_TOKEN="$tok" gh release view base-ib --repo "$repo" >/dev/null 2>&1; then
+                if GH_TOKEN="$tok" gh release create base-ib "$OUT_TAR" --repo "$repo" \
+                  --title "Unified Base ImageBuilder (ROS 25.12 + Linux 6.12)" \
+                  --notes "Unified ROS 25.12 Base ImageBuilder artifacts (mediatek_filogic & qualcommax_ipq60xx)."; then
+                  return 0
+                fi
+              else
+                if GH_TOKEN="$tok" gh release upload base-ib "$OUT_TAR" --repo "$repo" --clobber; then
+                  return 0
+                fi
+              fi
+              sleep $((attempt * 5))
+            done
+            return 1
+          }
+
+          upload_release "$GITHUB_REPOSITORY" "$GH_TOKEN" || { echo "上传本仓库 base-ib 失败" >&2; exit 1; }
+          if [ -n "${SYNC_REPO:-}" ] && [ -n "${SYNC_TOKEN:-}" ]; then
+            echo "正在同步底座资产到下游仓库 base-ib..."
+            upload_release "$SYNC_REPO" "$SYNC_TOKEN" || { echo "同步下游仓库 base-ib 失败" >&2; exit 1; }
+          fi
+
+  finalize-base-ib:
+    name: Finalize Base-IB Fingerprint & Sync Downstream
+    needs: [prepare, rebuild-base-ib]
+    if: needs.prepare.outputs.should_build == 'true' && needs.rebuild-base-ib.result == 'success' && (inputs.only_sync_toolchain || 'false') != 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Record Upstream Fingerprint in Public & Downstream Releases (base-ib)
+        if: needs.prepare.outputs.stamp_fingerprint == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_TOKEN: ${{ secrets.PRIVATE_SYNC_TOKEN }}
+          SYNC_REPO: ${{ secrets.PRIVATE_SYNC_REPO }}
+          UPSTREAM_FP: ${{ needs.prepare.outputs.upstream_fp }}
+          UPSTREAM_SUMMARY: ${{ needs.prepare.outputs.upstream_summary }}
+        run: |
+          set -euo pipefail
+          BUILD_TIME="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S CST')"
+          NOTES="$(printf 'Unified OpenWrt 25.12 Base ImageBuilder artifacts (mediatek_filogic & qualcommax_ipq60xx).\n\n- Updated: %s\n- Upstream: `%s`\n- [upstream-fingerprint: %s]\n' "$BUILD_TIME" "$UPSTREAM_SUMMARY" "$UPSTREAM_FP")"
+          gh release edit base-ib --repo "$GITHUB_REPOSITORY" --notes "$NOTES"
+          if [ -n "${SYNC_REPO:-}" ] && [ -n "${SYNC_TOKEN:-}" ]; then
+            GH_TOKEN="$SYNC_TOKEN" gh release edit base-ib --repo "$SYNC_REPO" --notes "$NOTES"
+          fi
+
+      - name: Dispatch Downstream Fast Pack Firmware (best-effort)
+        if: (inputs.run_fast_pack || 'true') != 'false'
+        continue-on-error: true
+        env:
+          SYNC_TOKEN: ${{ secrets.PRIVATE_SYNC_TOKEN }}
+          SYNC_REPO: ${{ secrets.PRIVATE_SYNC_REPO }}
+        run: |
+          if [ -n "${SYNC_REPO:-}" ] && [ -n "${SYNC_TOKEN:-}" ]; then
+            GH_TOKEN="$SYNC_TOKEN" gh workflow run fast-pack.yml --repo "$SYNC_REPO" --ref main -f "config_file=all"
+          fi
